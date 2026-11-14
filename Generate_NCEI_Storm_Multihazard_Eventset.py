@@ -413,7 +413,7 @@ def build_county_event_dictionaries(ae_df, mhp_df, us_county_polygons, year_rang
                 # Identify single-hazard only events (not part of multi-hazard pairs)
                 multi_events = set(mhp_county['EVENT_ID'].unique())
                 single_events = set(ae_county['EVENT_ID'].unique())
-                single_only_events = single_events.symmetric_difference(multi_events)
+                single_only_events = single_events - multi_events
                 sh_only_county = ae_county[ae_county['EVENT_ID'].isin(single_only_events)]
                 
                 # Populate single-hazard dict
