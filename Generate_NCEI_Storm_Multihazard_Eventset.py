@@ -153,17 +153,23 @@ def filter_by_temporal_range(df, start_year, end_year):
     ]
 
 
-def filter_by_state_and_zone(df):
+def filter_by_geoid_state_zone(df,shapefile_path):
     """Remove unwanted states and marine zone-only events."""
+    
+    us_county_polygons=prepare_county_shapefiles(shapefile_path)
+    county_geoids = set(
+        us_county_polygons["GEOID"].astype(str).str.zfill(5))
     exclusion_states = [
         "ALASKA", "AMERICAN SAMOA", "ATLANTIC NORTH", "ATLANTIC SOUTH", "E PACIFIC",
         "GUAM WATERS", "GUAM", "GULF OF ALASKA", "GULF OF MEXICO", "HAWAII WATERS",
         "HAWAII", "LAKE ERIE", "LAKE HURON", "LAKE MICHIGAN", "LAKE ONTARIO",
         "LAKE ST CLAIR", "LAKE SUPERIOR", "PUERTO RICO", "ST LAWRENCE R", "VIRGIN ISLANDS",
     ]
+    df = df[df["GEOID"].isin(county_geoids)]
     df = df[~df["STATE"].isin(exclusion_states)]
     df = df[df['CZ_TYPE'] != 'M']  # Remove marine zones
     return df
+
 
 
 def filter_by_hazard_type(df, inclusion_filter):
@@ -480,22 +486,25 @@ def save_dictionaries_as_pickle(dicts, output_path):
 
 
 def save_summary_statistics(ae_df, sh_df, mhp_df, mh_df, output_path):
-    """Save event set count statistics to text file."""
+    """Save unique event and multi-hazard pair counts to a text file."""
+
     event_set_count_outputs = [
-        f"Total Number of Hazard Events: {len(ae_df)}",
-        f"Number of Single-Hazard Only Events (SH): {len(sh_df)}",
-        f"Number of Multi-Hazard Pairs (MHP): {int(len(mhp_df)/2)}",
-        f"Number of Unique Multi-Hazard Events (MH): {len(mh_df)}",
+        f"Unique EVENT_IDs in All Hazard Events (AE): {ae_df['EVENT_ID'].nunique()}",
+        f"Unique EVENT_IDs in Single-Hazard Only Events (SH): {sh_df['EVENT_ID'].nunique()}",
+        f"Number of Multi-Hazard Event Pairs (MHP): "
+        f"{mhp_df['PAIR_ID'].nunique() if 'PAIR_ID' in mhp_df.columns else 0}",
+        f"Unique EVENT_IDs in Multi-Hazard Events (MH): {mh_df['EVENT_ID'].nunique()}",
     ]
-    
+
     with open(output_path, "w", encoding="utf-8") as fp:
         for line in event_set_count_outputs:
             fp.write(line + "\n")
-    
+
     print(f"Counts saved to: {output_path}")
-    
+
     for line in event_set_count_outputs:
         print(line)
+    
 
 
 # ============================================================================
@@ -601,7 +610,7 @@ def generate_ncei_multihazard_eventset(
     ae_df = clean_impact_columns(ae_df)
     ae_df = reindex_columns(ae_df)
     ae_df = filter_by_temporal_range(ae_df, start_year, end_year)
-    ae_df = filter_by_state_and_zone(ae_df)
+    ae_df = filter_by_geoid_state_zone(ae_df,us_county_shapefile_path)
     ae_df = filter_by_hazard_type(ae_df, hazard_event_inclusion_filter)
     ae_df = filter_by_impact(ae_df, inj, dth, c, p)
     ae_df = ae_df.drop_duplicates()
@@ -695,16 +704,21 @@ def generate_ncei_multihazard_eventset(
     }
 
 
+    
 # ============================================================================
 # EXAMPLE USAGE
 # ============================================================================
 
 if __name__ == "__main__":
     # User-defined parameters
-    CLEANED_NCEI_PARQUET_PATH = r"C:\path\to\cleaned\NCEI_Storm_Database_Cleaned_Details_1996-2024_v2.parquet"
-    US_COUNTY_SHAPEFILE_PATH = r'C:\path\to\CONUS_cb_2018_us_county_500k_WGS84.shp'
-    OUTPUT_BASE_PATH = r'C:\output_path'
     
+    OUTPUT_DIR = r'C:\path_to_output_dir'  # Replace with actual path
+    
+    CLEANED_NCEI_PARQUET_PATH = r"C:\path_to_NCEI_Storm_Database_Cleaned_Details_1996-2024.parquet" # Replace with actual path
+    
+    US_COUNTY_SHAPEFILE_PATH = r'C:\path_to_CONUS_cb_2018_us_county_500k_WGS84.shp' # Replace with actual path
+    #US_COUNTY_SHAPEFILE_PATH = r'https://raw.githubusercontent.com/jagreen1/MultiHazard_NCEI_Storm_Eventset_Tools/refs/heads/main/CONUS_cb_2018_us_county_500k_WGS84.zip'  # Replace with actual path or URL
+
     START_YEAR = 1996
     END_YEAR = 2024
     TIME_LAG_DAYS = 10
@@ -734,5 +748,5 @@ if __name__ == "__main__":
         c=IMPACT_THRESHOLDS['c'],
         p=IMPACT_THRESHOLDS['p'],
         us_county_shapefile_path=US_COUNTY_SHAPEFILE_PATH,
-        output_base_path=OUTPUT_BASE_PATH,
+        output_base_path=OUTPUT_DIR,
     )
