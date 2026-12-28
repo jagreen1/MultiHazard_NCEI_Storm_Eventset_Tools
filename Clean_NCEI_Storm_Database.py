@@ -1256,12 +1256,12 @@ def clean_ncei_storm_database(input_dir, output_dir, cpi_lookup_source, nws_zone
 
 if __name__ == "__main__":
     # User-defined directories and data sources
-    # INPUT_DIR = r'C:\test_input'  # Replace with actual path
-    # OUTPUT_DIR = r'C:\test_output'  # Replace with actual path
+    INPUT_DIR = r'C:\path_to_input_dir'  # Replace with actual path
+    OUTPUT_DIR = r'C:\path_to_output_dir'  # Replace with actual path
 
     # Lookup table sources (filepath or URL) - REQUIRED
-    #CPI_LOOKUP_SOURCE = r'C:\path\to\US_BLS_CPI_Inflation_1950-2024.txt'  # Replace with actual path or URL
-    #NWS_ZONE_LOOKUP_SOURCE = r'C:\path\to\NWS_Zone_to_County_FIPS.csv'  # Replace with actual path or URL
+    CPI_LOOKUP_SOURCE = r'C:\path_to_US_BLS_CPI_Inflation_1950-2024.txt'  # Replace with actual path or URL
+    NWS_ZONE_LOOKUP_SOURCE = r'C:\path_to_NWS_Zone_to_County_FIPS.csv'  # Replace with actual path or URL
     
     CPI_LOOKUP_SOURCE = r'https://raw.githubusercontent.com/jagreen1/MultiHazard_NCEI_Storm_Eventset_Tools/refs/heads/main/US_BLS_CPI_Inflation_1950-2024.txt'  # Replace with actual path or URL
     NWS_ZONE_LOOKUP_SOURCE = r'https://raw.githubusercontent.com/jagreen1/MultiHazard_NCEI_Storm_Eventset_Tools/refs/heads/main/NWS_Zone_to_County_FIPS_bp18mr25.dbx.txt.csv'  # Replace with actual path or URL
