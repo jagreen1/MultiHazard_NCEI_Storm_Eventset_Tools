@@ -711,17 +711,15 @@ def generate_ncei_multihazard_eventset(
 
 if __name__ == "__main__":
     # User-defined parameters
-    
     OUTPUT_DIR = r'C:\path_to_output_dir'  # Replace with actual path
-    
     CLEANED_NCEI_PARQUET_PATH = r"C:\path_to_NCEI_Storm_Database_Cleaned_Details_1996-2024.parquet" # Replace with actual path
-    
-    US_COUNTY_SHAPEFILE_PATH = r'C:\path_to_CONUS_cb_2018_us_county_500k_WGS84.shp' # Replace with actual path
-    #US_COUNTY_SHAPEFILE_PATH = r'https://raw.githubusercontent.com/jagreen1/MultiHazard_NCEI_Storm_Eventset_Tools/refs/heads/main/CONUS_cb_2018_us_county_500k_WGS84.zip'  # Replace with actual path or URL
+    US_COUNTY_SHAPEFILE_PATH = r'C:\path_to_CONUS_cb_2018_us_county_500k_WGS84.shp' # Replace with actual path or URL
+   
+    US_COUNTY_SHAPEFILE_PATH = r'https://raw.githubusercontent.com/jagreen1/MultiHazard_NCEI_Storm_Eventset_Tools/refs/heads/main/CONUS_cb_2018_us_county_500k_WGS84.zip' 
 
     START_YEAR = 1996
     END_YEAR = 2024
-    TIME_LAG_DAYS = 10
+    TIME_LAG_DAYS = 30
     
     HAZARD_INCLUSION_FILTER = [
         "av", "bz", "cfl", "cw", "df", "dr", "ds", "ew", "fc", "ff", "fg", "fl",
@@ -750,3 +748,5 @@ if __name__ == "__main__":
         us_county_shapefile_path=US_COUNTY_SHAPEFILE_PATH,
         output_base_path=OUTPUT_DIR,
     )
+
+
