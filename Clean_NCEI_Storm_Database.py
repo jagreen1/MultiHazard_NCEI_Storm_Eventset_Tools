@@ -36,14 +36,19 @@ Access the most recent txt file for BLS CPI (urban consumers) inflation conversi
 from datetime import datetime
 import glob
 import os
+import re
+import tempfile
 import numpy as np
 import pandas as pd
+import geopandas as gpd
 import pytz
 from ftplib import FTP, all_errors as ftp_errors
 import urllib.request
 import urllib.error
+from urllib.parse import urlparse
 from pathlib import Path
-import re
+import pyarrow.parquet as pq
+
 
 pd.set_option('display.max_columns', None)
 
@@ -452,34 +457,50 @@ def load_storm_data(input_dir, pattern="*details*.csv.gz"):
     return pd.concat(dataframes, ignore_index=True)
 
 
+def read_file(path, delimiter):
+    lower = path.lower()
+    if lower.endswith(('.parquet', '.pq')):
+        geo = b'geo' in (pq.read_schema(path).metadata or {})
+        return gpd.read_parquet(path) if geo else pd.read_parquet(path)
+    if lower.endswith('.zip'):
+        return gpd.read_file(f"zip://{path}")
+    if lower.endswith(('.shp', '.geojson', '.json', '.gpkg')):
+        return gpd.read_file(path)
+    return pd.read_csv(path, delimiter=delimiter)
+
+
 def load_lookup_data(source, delimiter=','):
-    """
-    Load reference data from either a local file or remote URL.
-    
-    Parameters
-    ----------
-    source : str
-        Either a file path or URL to load data from
-    delimiter : str, optional
-        Delimiter used in CSV file (default: ',')
-    
-    Returns
-    -------
-    pd.DataFrame
-        Loaded data
-    """
+    """Load a Parquet, shapefile/GeoJSON/GeoPackage, or delimited text file from a path or URL."""
+    is_url = source.startswith(('http://', 'https://', 'ftp://'))
+    path = urlparse(source).path.lower() if is_url else source.lower()
+
     try:
-        if source.startswith(('http://', 'https://', 'ftp://')):
-            # Load from URL
-            return pd.read_csv(source, delimiter=delimiter)
-        else:
-            # Load from local file
-            if not os.path.exists(source):
-                raise FileNotFoundError(f"Lookup file not found: {source}")
-            return pd.read_csv(source, delimiter=delimiter)
+        if not is_url and not os.path.exists(source):
+            raise FileNotFoundError(f"Lookup file not found: {source}")
+        if is_url and path.endswith('.shp'):
+            raise ValueError("Remote shapefiles must be a .zip archive, not a bare .shp URL")
+
+        if is_url and path.endswith(('.zip', '.parquet', '.pq')):
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                local = os.path.join(tmp_dir, os.path.basename(path))
+                urllib.request.urlretrieve(source, local)
+                data = read_file(local, delimiter)
+                return data
+
+        data = read_file(local, delimiter)
+        return data
+
     except Exception as e:
         raise ValueError(f"Failed to load data from {source}: {str(e)}")
 
+def prepare_county_shapefiles(shapefile_path):
+    """Load and prepare US county shapefile."""
+    us_county_polygons = load_lookup_data(shapefile_path)
+    us_county_polygons = us_county_polygons.dissolve(by='GEOID')
+    us_county_polygons = us_county_polygons.reset_index(drop=False)
+    us_county_polygons['GEOID'] = us_county_polygons['GEOID'].astype(str).str.zfill(5)
+    print(f'US County Polygon CRS: {us_county_polygons.geometry.crs}')
+    return us_county_polygons
 
 def filter_required_fields(df):
     """Remove records with missing critical fields."""
@@ -496,29 +517,383 @@ def filter_required_fields(df):
     removed = initial_count - len(df)
     print(f"Filtered required fields: removed {removed} records")
     return df
+    
+def standardize_location_fields(
+    df,
+    nws_to_fips_df,
+    county_gdf,
+    remove_unconverted=True,
+):
+    """Standardize county identifiers, convert zone rows, and report failed zones."""
+    def clean_text(series):
+        return (
+            series.astype(str)
+            .str.strip()
+            .str.upper()
+            .str.replace(r"\s+", " ", regex=True)
+        )
 
+    def clean_code(series, width):
+        return (
+            series.astype(str)
+            .str.strip()
+            .str.replace(r"\.0$", "", regex=True)
+            .str.zfill(width)
+        )
 
-def standardize_location_fields(df):
-    """Clean and standardize county zone identifiers."""
-    df['CZ_NAME'] = df['CZ_NAME'].astype(str).str.strip().str.upper()
-    df["CZ_FIPS"] = df["CZ_FIPS"].astype(str).str.strip()
-    
-    # Convert NWS zones (CZ_TYPE='Z') to county FIPS codes
-    cz_type_c = df[df["CZ_TYPE"] == "C"]
-    mapping = cz_type_c.set_index(["STATE_FIPS", "STATE", "CZ_NAME"])["CZ_FIPS"].to_dict()
-    
-    def map_cz_fips(row):
-        if row["CZ_TYPE"] == "Z":
-            key = (row["STATE_FIPS"], row["STATE"], row["CZ_NAME"])
-            return mapping.get(key, row["CZ_FIPS"])
-        return row["CZ_FIPS"]
-    
-    df["CZ_FIPS"] = df.apply(map_cz_fips, axis=1)
-    df["CZ_FIPS"] = df["CZ_FIPS"].astype(str).str.zfill(3)
-    df["STATE_FIPS"] = df["STATE_FIPS"].astype(str).str.zfill(2)
+    def canonical_name(value):
+        """Remove county-type suffixes and generic COUNTY words from names."""
+        if pd.isna(value):
+            return None
+
+        name = str(value).strip().upper()
+        name = re.sub(r"\s*\([A-Z]\)$", "", name)
+        name = re.sub(r"\bCOUNTY\b", "", name)
+        name = re.sub(r"\s+", " ", name).strip()
+        return name or None
+
+    def compile_name_pattern(value):
+        """Compile a flexible regex from the significant name tokens."""
+        name = canonical_name(value)
+        if name is None:
+            return None
+
+        tokens = re.findall(r"[A-Z0-9]+", name)
+        if not tokens:
+            return None
+
+        pattern = (
+            r"(?<![A-Z0-9])"
+            + r"[^A-Z0-9]*".join(re.escape(token) for token in tokens)
+            + r"(?![A-Z0-9])"
+        )
+        return re.compile(pattern)
+
+    def names_match(event_name, event_pattern, reference_name, reference_pattern):
+        if event_pattern is None or reference_pattern is None:
+            return False
+
+        normalized_event = canonical_name(event_name)
+        normalized_reference = canonical_name(reference_name)
+        if normalized_event is None or normalized_reference is None:
+            return False
+
+        return (
+            event_pattern.search(normalized_reference) is not None
+            or reference_pattern.search(normalized_event) is not None
+        )
+
+    df = df.copy().reset_index(drop=True)
+    original_df = df.copy()
+
+    # Normalize event fields.
+    df["STATE"] = clean_text(df["STATE"])
+    df["STATE_FIPS"] = clean_code(df["STATE_FIPS"], 2)
+    df["CZ_NAME"] = clean_text(df["CZ_NAME"])
+    df["CZ_FIPS"] = clean_code(df["CZ_FIPS"], 3)
+
+    # Prepare county GeoDataFrame candidates, preserving row order.
+    required_gdf = {"STATEFP", "NAME"}
+    missing_gdf = required_gdf - set(county_gdf.columns)
+    if missing_gdf:
+        raise ValueError(
+            f"County GeoDataFrame is missing required columns: {sorted(missing_gdf)}"
+        )
+
+    gdf = county_gdf.copy()
+    gdf["STATEFP"] = clean_code(gdf["STATEFP"], 2)
+    gdf["NAME"] = clean_text(gdf["NAME"])
+
+    if "GEOID" in gdf.columns:
+        gdf["COUNTY_GEOID"] = clean_code(gdf["GEOID"], 5)
+    elif "COUNTYFP" in gdf.columns:
+        gdf["COUNTYFP"] = clean_code(gdf["COUNTYFP"], 3)
+        gdf["COUNTY_GEOID"] = gdf["STATEFP"] + gdf["COUNTYFP"]
+    else:
+        raise ValueError(
+            "County GeoDataFrame must contain either 'GEOID' or 'COUNTYFP'"
+        )
+
+    valid_gdf = gdf.loc[
+        gdf["STATEFP"].str.fullmatch(r"\d{2}", na=False)
+        & gdf["NAME"].notna()
+        & gdf["NAME"].ne("")
+        & gdf["COUNTY_GEOID"].str.fullmatch(r"\d{5}", na=False)
+        & gdf["COUNTY_GEOID"].str[:2].eq(gdf["STATEFP"])
+    ]
+
+    gdf_candidates = {}
+    for state_fips, county_name, geoid in valid_gdf[
+        ["STATEFP", "NAME", "COUNTY_GEOID"]
+    ].itertuples(index=False, name=None):
+        name_pattern = compile_name_pattern(county_name)
+        if name_pattern is not None:
+            gdf_candidates.setdefault(state_fips, []).append(
+                (county_name, geoid, name_pattern)
+            )
+
+    # County-event candidates are retained as a fallback for zone conversion.
+    county_rows = df.loc[
+        df["CZ_TYPE"].eq("C"),
+        ["STATE", "STATE_FIPS", "CZ_NAME", "CZ_FIPS"],
+    ].copy()
+
+    county_rows = county_rows.loc[
+        county_rows["CZ_FIPS"].str.fullmatch(r"\d{3}", na=False)
+        & county_rows["CZ_NAME"].notna()
+        & county_rows["CZ_NAME"].ne("")
+    ]
+
+    county_candidates = {}
+    for state, state_fips, county_name, county_fips in county_rows.itertuples(
+        index=False, name=None
+    ):
+        name_pattern = compile_name_pattern(county_name)
+        if name_pattern is not None:
+            county_candidates.setdefault((state, state_fips), []).append(
+                (county_name, county_fips, name_pattern)
+            )
+
+    # Prepare the NWS lookup on a copy; do not modify the source lookup.
+    required_lookup = {"STATE", "NAME", "COUNTY", "FIPS"}
+    missing_lookup = required_lookup - set(nws_to_fips_df.columns)
+    if missing_lookup:
+        raise ValueError(
+            f"NWS lookup is missing required columns: {sorted(missing_lookup)}"
+        )
+
+    lookup = nws_to_fips_df.copy()
+    lookup["STATE"] = clean_text(lookup["STATE"])
+    lookup["NAME"] = clean_text(lookup["NAME"])
+    lookup["COUNTY"] = clean_text(lookup["COUNTY"])
+    lookup["FIPS"] = clean_code(lookup["FIPS"], 5)
+
+    valid_lookup = lookup.loc[
+        lookup["STATE"].notna()
+        & lookup["NAME"].notna()
+        & lookup["COUNTY"].notna()
+        & lookup["COUNTY"].ne("")
+        & lookup["FIPS"].str.fullmatch(r"\d{5}", na=False)
+    ]
+
+    lookup_candidates = {}
+    for state, zone_name, county_name, fips in valid_lookup[
+        ["STATE", "NAME", "COUNTY", "FIPS"]
+    ].itertuples(index=False, name=None):
+        zone_pattern = compile_name_pattern(zone_name)
+        county_pattern = compile_name_pattern(county_name)
+
+        if zone_pattern is not None and county_pattern is not None:
+            lookup_candidates.setdefault(state, []).append(
+                (zone_name, county_name, fips, zone_pattern, county_pattern)
+            )
+
+    failed_positions = []
+    resolution_cache = {}
+
+    # Process zone rows against the county GeoDataFrame.
+    for idx, row in df.loc[df["CZ_TYPE"].isin(["Z"])].iterrows():
+        state = row["STATE"]
+        state_fips = row["STATE_FIPS"]
+        event_name = row["CZ_NAME"]
+        cz_type = row["CZ_TYPE"]
+
+        if pd.isna(state_fips) or pd.isna(event_name):
+            if cz_type == "Z":
+                failed_positions.append(idx)
+            continue
+
+        cache_key = (cz_type, state, state_fips, event_name)
+
+        if cache_key not in resolution_cache:
+            event_pattern = compile_name_pattern(event_name)
+            match = None
+
+            # First, try matching the event name to county_gdf NAME.
+            for county_name, geoid, reference_pattern in gdf_candidates.get(
+                state_fips, ()
+            ):
+                if names_match(
+                    event_name, event_pattern, county_name, reference_pattern
+                ):
+                    match = (county_name, geoid[-3:])
+                    break
+
+            # For zone rows only, fall back to county event rows and NWS lookup.
+            if match is None and cz_type == "Z" and event_pattern is not None:
+                for county_name, county_fips, reference_pattern in (
+                    county_candidates.get((state, state_fips), ())
+                ):
+                    if names_match(
+                        event_name, event_pattern, county_name, reference_pattern
+                    ):
+                        match = (county_name, county_fips)
+                        break
+
+            if match is None and cz_type == "Z" and event_pattern is not None:
+                for (
+                    zone_name,
+                    county_name,
+                    fips,
+                    zone_pattern,
+                    county_pattern,
+                ) in lookup_candidates.get(state, ()):
+                    if fips[:2] != state_fips:
+                        continue
+
+                    if (
+                        names_match(event_name, event_pattern, zone_name, zone_pattern)
+                        or names_match(
+                            event_name, event_pattern, county_name, county_pattern
+                        )
+                    ):
+                        match = (county_name, fips[-3:])
+                        break
+
+            resolution_cache[cache_key] = match
+
+        match = resolution_cache[cache_key]
+
+        if match is None:
+            # Keep unmatched county rows as-is; report failed zone conversions.
+            if cz_type == "Z":
+                failed_positions.append(idx)
+            continue
+
+        county_name, county_fips = match
+        df.at[idx, "CZ_NAME"] = county_name
+        df.at[idx, "CZ_FIPS"] = county_fips
+
+    failed_df = original_df.iloc[failed_positions].copy()
+
+    # Format identifiers and create GEOID.
+    df["CZ_FIPS"] = df["CZ_FIPS"].astype("string").str.zfill(3)
+    df["STATE_FIPS"] = df["STATE_FIPS"].astype("string").str.zfill(2)
     df["GEOID"] = df["STATE_FIPS"] + df["CZ_FIPS"]
+
+    # A failed zone mapping must not yield a GEOID made from the zone number.
+    # if failed_positions:
+    #     df.loc[failed_positions, "GEOID"] = pd.NA
+
+    if remove_unconverted:
+        df = df.drop(index=failed_positions).copy()
+
+    if failed_positions:
+        action = "removed" if remove_unconverted else "retained"
+        print(
+            f"{len(failed_df)} zone events failed location mapping and were {action}"
+        )
+
+    return df, failed_df
     
-    return df
+# def standardize_location_fields(df, nws_to_fips_df):
+#     """Convert NWS zone events to counties and return unmatched events separately."""
+#     def clean_text(series):
+#         return (series.astype("string").str.strip().str.upper().str.replace(r"\s+", " ", regex=True))
+
+#     def clean_code(series, width):
+#         return (series.astype("string").str.strip().str.replace(r"\.0$", "", regex=True).str.zfill(width))
+
+#     # Keep the original rows for the returned unmatched-events DataFrame.
+#     original_df = df.copy()
+#     df = df.copy().reset_index(drop=True)
+
+#     # Normalize event fields.
+#     df["STATE"] = clean_text(df["STATE"])
+#     df["CZ_NAME"] = clean_text(df["CZ_NAME"])
+#     df["STATE_FIPS"] = clean_code(df["STATE_FIPS"], 2)
+#     df["CZ_FIPS"] = clean_code(df["CZ_FIPS"], 3)
+
+#     # Work with a copy so the conversion table itself is not changed.
+#     lookup = nws_to_fips_df.copy()
+#     required = {"STATE", "ZONE", "NAME", "COUNTY", "FIPS"}
+#     missing = required - set(lookup.columns)
+#     if missing:
+#         raise ValueError(f"NWS lookup is missing required columns: {sorted(missing)}")
+
+#     lookup["STATE"] = clean_text(lookup["STATE"])
+#     lookup["NAME"] = clean_text(lookup["NAME"])
+#     lookup["COUNTY"] = clean_text(lookup["COUNTY"])
+#     lookup["ZONE"] = clean_code(lookup["ZONE"], 3)
+#     lookup["FIPS"] = clean_code(lookup["FIPS"], 5)
+#     lookup["STATE_FIPS"] = lookup["FIPS"].str[:2]
+
+#     valid_lookup = lookup.loc[
+#         lookup["STATE"].notna()
+#         & lookup["ZONE"].notna()
+#         & lookup["NAME"].notna()
+#         & lookup["COUNTY"].notna()
+#         & lookup["COUNTY"].ne("")
+#         & lookup["FIPS"].str.fullmatch(r"\d{5}", na=False)
+#     ].copy()
+
+#     # Match event STATE, STATE_FIPS, zone number, and input zone name (NAME).
+#     # COUNTY and FIPS are the county values assigned to a matched event.
+#     key_cols = ["STATE", "STATE_FIPS", "ZONE", "NAME"]
+#     valid_lookup = valid_lookup.drop_duplicates(
+#         subset=key_cols + ["COUNTY", "FIPS"]
+#     )
+
+#     # Accept only keys that identify one unique county/FIPS pair.
+#     mapping = {}
+#     for key, group in valid_lookup.groupby(key_cols, sort=False):
+#         county_fips = group[["COUNTY", "FIPS"]].drop_duplicates()
+#         if len(county_fips) == 1:
+#             mapping[key] = county_fips.iloc[0].to_dict()
+
+#     zone_mask = df["CZ_TYPE"].eq("Z")
+#     unmatched_positions = []
+
+#     for idx, row in df.loc[zone_mask].iterrows():
+#         values = (row["STATE"],row["STATE_FIPS"],row["CZ_FIPS"],row["CZ_NAME"])
+
+#         if any(pd.isna(value) for value in values):
+#             unmatched_positions.append(idx)
+#             continue
+
+#         match = mapping.get(values)
+
+#         # Confirm lookup FIPS belongs to the event's state.
+#         if match is None or match["FIPS"][:2] != row["STATE_FIPS"]:
+#             unmatched_positions.append(idx)
+#             continue
+
+#         df.at[idx, "CZ_NAME"] = match["COUNTY"]
+#         df.at[idx, "CZ_FIPS"] = match["FIPS"][-3:]
+
+#     # Return the unmatched original event rows separately, and remove them
+#     # from the retained hazard-event set.
+#     removed_df = original_df.iloc[unmatched_positions].copy()
+#     df = df.drop(index=unmatched_positions).copy()
+
+#     df["CZ_FIPS"] = df["CZ_FIPS"].astype("string").str.zfill(3)
+#     df["STATE_FIPS"] = df["STATE_FIPS"].astype("string").str.zfill(2)
+#     df["GEOID"] = df["STATE_FIPS"] + df["CZ_FIPS"]
+
+#     print(f"Dropped {len(removed_df)} zone events without a valid county conversion")
+#     return df, removed_df
+
+# def standardize_location_fields(df):
+#     """Clean and standardize county zone identifiers."""
+#     df['CZ_NAME'] = df['CZ_NAME'].astype(str).str.strip().str.upper()
+#     df["CZ_FIPS"] = df["CZ_FIPS"].astype(str).str.strip()
+    
+#     # Convert NWS zones (CZ_TYPE='Z') to county FIPS codes
+#     cz_type_c = df[df["CZ_TYPE"] == "C"]
+#     mapping = cz_type_c.set_index(["STATE_FIPS", "STATE", "CZ_NAME"])["CZ_FIPS"].to_dict()
+    
+#     def map_cz_fips(row):
+#         if row["CZ_TYPE"] == "Z":
+#             key = (row["STATE_FIPS"], row["STATE"], row["CZ_NAME"])
+#             return mapping.get(key, row["CZ_FIPS"])
+#         return row["CZ_FIPS"]
+    
+#     df["CZ_FIPS"] = df.apply(map_cz_fips, axis=1)
+#     df["CZ_FIPS"] = df["CZ_FIPS"].astype(str).str.zfill(3)
+#     df["STATE_FIPS"] = df["STATE_FIPS"].astype(str).str.zfill(2)
+#     df["GEOID"] = df["STATE_FIPS"] + df["CZ_FIPS"]
+    
+#     return df
 
 
 def standardize_source_field(df):
@@ -677,6 +1052,7 @@ def compute_location_completeness(df):
     
     metrics = {
         'with_coordinates': (df.BEGIN_LAT.notna() & df.BEGIN_LON.notna()).sum(),
+        'with_geoid': df.GEOID.notna().sum(),
         'with_cz_name': df.CZ_NAME.notna().sum(),
         'with_cz_fips': df.CZ_FIPS.notna().sum(),
         'with_state_fips': df.STATE_FIPS.notna().sum(),
@@ -701,7 +1077,7 @@ def compute_location_completeness(df):
 # ============================================================================
 
 def clean_ncei_storm_database(input_dir, output_dir, cpi_lookup_source, nws_zone_lookup_source,
-                              inflation_target_year=2024):
+                              county_shapefile_path, inflation_target_year, remove_unconverted_bol):
     """
     Process and clean NCEI Storm Events Database.
     
@@ -724,32 +1100,42 @@ def clean_ncei_storm_database(input_dir, output_dir, cpi_lookup_source, nws_zone
         Examples:
         - 'C:/data/NWS_Zone_to_County_FIPS.csv'
         - 'https://raw.githubusercontent.com/.../NWS_Zone_to_County_FIPS.csv'
+    county_shapefile_path : str
+        Path to local SHP file or URL for US Census Bureau county location standardization.
+        - 'C:/data/cb_2024_us_county_500k.csv'
+        - 'https://raw.githubusercontent.com/.../cb_2024_us_county_500k.csv'
     inflation_target_year : int, optional
         Year to normalize damage values to (default: 2024)
     
     Returns
     -------
     tuple of pd.DataFrame
-        (df_full, df_subset) where df_full is 1950-2024 data and df_subset is 1996-2024 data
+        (df_full, df_subset, removed_unconverted_location_df)
+        where df_full is 1950-2024 data, df_subset is 1996-2024 data, 
+        and removed_unconverted_location_df is removed entries with poor location information
     
     Examples
     --------
     >>> # Using local files
-    >>> df_full, df_1996 = clean_ncei_storm_database(
+    >>> df_full, df_1996, removed_unconverted_location_df = clean_ncei_storm_database(
     ...     input_dir='C:/data/input',
     ...     output_dir='C:/data/output',
     ...     cpi_lookup_source='C:/data/US_BLS_CPI_Inflation_1950-2024.txt',
     ...     nws_zone_lookup_source='C:/data/NWS_Zone_to_County_FIPS.csv',
+    ...     county_shapefile_path='C:/data/cb_2024_us_county_500k.shp',
     ...     inflation_target_year=2024
+    ...     remove_unconverted_bol=True,
     ... )
     
     >>> # Using remote URLs
-    >>> df_full, df_1996 = clean_ncei_storm_database(
+    >>> df_full, df_1996, removed_unconverted_location_df = clean_ncei_storm_database(
     ...     input_dir='C:/data/input',
     ...     output_dir='C:/data/output',
     ...     cpi_lookup_source='https://raw.githubusercontent.com/jagreen1/NCEI_Storm_Multihazard_Eventset/main/US_BLS_CPI_Inflation_1950-2024.txt',
     ...     nws_zone_lookup_source='https://raw.githubusercontent.com/jagreen1/NCEI_Storm_Multihazard_Eventset/main/NWS_Zone_to_County_FIPS.csv',
-    ...     inflation_target_year=2024
+    ...     county_shapefile_path=r'https://raw.githubusercontent.com/jagreen1/MultiHazard_NCEI_Storm_Eventset_Tools/refs/heads/main/CONUS_cb_2018_us_county_500k_WGS84.zip',
+    ...     inflation_target_year=2024,
+    ...     remove_unconverted_bol=True,
     ... )
     """
     
@@ -767,7 +1153,11 @@ def clean_ncei_storm_database(input_dir, output_dir, cpi_lookup_source, nws_zone
     
     print(f"  Loading NWS zone to county FIPS mapping from: {nws_zone_lookup_source}")
     nws_to_fips_df = load_lookup_data(nws_zone_lookup_source, delimiter=',')
-    
+
+    # Load county geometry reference data from file or URL
+    print(f" Load county geometry shapefile reference data from: {county_shapefile_path}")
+    county_gdf = prepare_county_shapefiles(county_shapefile_path)
+
     # Load and process main dataset
     print("Loading storm event data...")
     df = load_storm_data(input_dir)
@@ -776,9 +1166,9 @@ def clean_ncei_storm_database(input_dir, output_dir, cpi_lookup_source, nws_zone
     # Data cleaning pipeline
     print("Filtering required fields...")
     df = filter_required_fields(df)
-    
+
     print("Standardizing location fields...")
-    df = standardize_location_fields(df)
+    df,removed_unconverted_location_df = standardize_location_fields(df,nws_to_fips_df,county_gdf,remove_unconverted=remove_unconverted_bol)                                
     df = df.drop_duplicates()
     
     print("Standardizing source field...")
@@ -797,11 +1187,8 @@ def clean_ncei_storm_database(input_dir, output_dir, cpi_lookup_source, nws_zone
     
     # Create and convert datetime fields
     print("Processing datetime fields...")
-    legacy_cols = [
-        "BEGIN_YEARMONTH", "BEGIN_DAY", "BEGIN_TIME", "BEGIN_DATE_TIME",
-        "END_YEARMONTH", "END_DAY", "END_TIME", "END_DATE_TIME",
-        "MONTH_NAME", "YEAR"
-    ]
+    legacy_cols = ["BEGIN_YEARMONTH", "BEGIN_DAY", "BEGIN_TIME", "BEGIN_DATE_TIME",
+                   "END_YEARMONTH", "END_DAY", "END_TIME", "END_DATE_TIME", "MONTH_NAME", "YEAR"]
     
     df["BEGIN_DATETIME"] = create_datetime_from_components(df, "BEGIN_")
     df["END_DATETIME"] = create_datetime_from_components(df, "END_")
@@ -835,10 +1222,17 @@ def clean_ncei_storm_database(input_dir, output_dir, cpi_lookup_source, nws_zone
     df = df.reindex(columns=OUTPUT_COLUMNS)
     df = df.sort_values(["BEGIN_DATETIME_UTC", "CZ_FIPS"], ascending=[True, True])
     df = df.drop_duplicates()
+
+    
+    # Save removed dataset
+    print(f"\nSaving removed dataset (1950-2024)...")
+    output_full = os.path.join(output_dir, "NCEI_Storm_Database_Cleaned_Details_1950-2024_v3_removed_events.parquet")
+    removed_unconverted_location_df.to_parquet(output_full, compression="gzip")
+    print(f"Saved to {output_full}")
     
     # Save full dataset (1950-2024)
     print(f"\nSaving full dataset (1950-2024)...")
-    output_full = os.path.join(output_dir, "NCEI_Storm_Database_Cleaned_Details_1950-2024.parquet")
+    output_full = os.path.join(output_dir, "NCEI_Storm_Database_Cleaned_Details_1950-2024_v3.parquet")
     df.to_parquet(output_full, compression="gzip")
     print(f"Saved to {output_full}")
     
@@ -848,12 +1242,12 @@ def clean_ncei_storm_database(input_dir, output_dir, cpi_lookup_source, nws_zone
     df_subset = df_subset.sort_values(["BEGIN_DATETIME_UTC", "CZ_FIPS"], ascending=[True, True])
     df_subset = df_subset.drop_duplicates()
     
-    output_subset = os.path.join(output_dir, "NCEI_Storm_Database_Cleaned_Details_1996-2024.parquet")
+    output_subset = os.path.join(output_dir, "NCEI_Storm_Database_Cleaned_Details_1996-2024_v3.parquet")
     df_subset.to_parquet(output_subset, compression="gzip")
     print(f"Saved to {output_subset}")
     
     print(f"\nSuccessfully completed NCEI Storm Database cleaning at {datetime.now()}")
-    return df, df_subset
+    return df, df_subset,removed_unconverted_location_df
 
 
 # ============================================================================
@@ -862,28 +1256,33 @@ def clean_ncei_storm_database(input_dir, output_dir, cpi_lookup_source, nws_zone
 
 if __name__ == "__main__":
     # User-defined directories and data sources
-    INPUT_DIR = r'C:\path\to\input\directory'  # Replace with actual path
-    OUTPUT_DIR = r'C:\path\to\output\directory'  # Replace with actual path
-    
+    # INPUT_DIR = r'C:\test_input'  # Replace with actual path
+    # OUTPUT_DIR = r'C:\test_output'  # Replace with actual path
+
     # Lookup table sources (filepath or URL) - REQUIRED
-    CPI_LOOKUP_SOURCE = r'https://raw.githubusercontent.com/jagreen1/MultiHazard_NCEI_Storm_Eventset_Tools/refs/heads/main/US_BLS_CPI_Inflation_1950-2024.txt'  # Replace with actual path or URL
-    NWS_ZONE_LOOKUP_SOURCE = r'https://raw.githubusercontent.com/jagreen1/MultiHazard_NCEI_Storm_Eventset_Tools/refs/heads/main/NWS_Zone_to_County_FIPS_bp18mr25.dbx.txt.csv'  # Replace with actual path or URL
-    
     #CPI_LOOKUP_SOURCE = r'C:\path\to\US_BLS_CPI_Inflation_1950-2024.txt'  # Replace with actual path or URL
     #NWS_ZONE_LOOKUP_SOURCE = r'C:\path\to\NWS_Zone_to_County_FIPS.csv'  # Replace with actual path or URL
+    
+    CPI_LOOKUP_SOURCE = r'https://raw.githubusercontent.com/jagreen1/MultiHazard_NCEI_Storm_Eventset_Tools/refs/heads/main/US_BLS_CPI_Inflation_1950-2024.txt'  # Replace with actual path or URL
+    NWS_ZONE_LOOKUP_SOURCE = r'https://raw.githubusercontent.com/jagreen1/MultiHazard_NCEI_Storm_Eventset_Tools/refs/heads/main/NWS_Zone_to_County_FIPS_bp18mr25.dbx.txt.csv'  # Replace with actual path or URL
+    US_COUNTY_SHAPEFILE_PATH = r'https://raw.githubusercontent.com/jagreen1/MultiHazard_NCEI_Storm_Eventset_Tools/refs/heads/main/cb_2024_us_county_500k.zip'  # Replace with actual path or URL
 
+    # Year for infilation lookup table. Will require the user to download new US BLS inflation data if interested in years 2025+.    
     INFLATION_YEAR = 2024
     
-    # STEP 1 (Optional): Download NCEI storm data
-    # Uncomment one of the following lines to download data before processing
-    # download_ncei_storm_data(INPUT_DIR, method='ftp')   # Download via FTP
-    # download_ncei_storm_data(INPUT_DIR, method='http')  # Download via HTTP
     
-    # STEP 2: Clean and process the data
-    df_full, df_1996 = clean_ncei_storm_database(
+    #STEP 1 (Optional): Download NCEI storm data
+    #Uncomment one of the following lines to download data before processing
+    #download_ncei_storm_data(INPUT_DIR, method='ftp')   # Download via FTP
+    #download_ncei_storm_data(INPUT_DIR, method='http')  # Download via HTTP
+    
+    #STEP 2: Clean and process the data
+    df_full, df_1996, removed_unconverted_location_df = clean_ncei_storm_database(
         input_dir=INPUT_DIR,
         output_dir=OUTPUT_DIR,
         cpi_lookup_source=CPI_LOOKUP_SOURCE,
         nws_zone_lookup_source=NWS_ZONE_LOOKUP_SOURCE,
-        inflation_target_year=INFLATION_YEAR
+        county_shapefile_path=US_COUNTY_SHAPEFILE_PATH,
+        inflation_target_year=INFLATION_YEAR,
+        remove_unconverted_bol=False,
     )
